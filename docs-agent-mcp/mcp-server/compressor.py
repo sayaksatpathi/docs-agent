@@ -179,6 +179,38 @@ def _split_into_blocks(text: str) -> list[str]:
     return blocks
 
 
+def _truncate_block(block: str, budget: int) -> str | None:
+    """Cut a fenced code block or table at a line boundary to fit ``budget``.
+
+    A code block keeps its opening fence and is closed again with a fence; a
+    table keeps its header and separator rows. Returns None when the block is
+    neither, or when not even one content line fits.
+    """
+    lines = block.split("\n")
+    if block.startswith("```") and len(lines) >= 3:
+        opening, body, closing = lines[0], lines[1:-1], "```"
+        kept: list[str] = []
+        size = len(opening) + 1 + len(closing)
+        for line in body:
+            if size + len(line) + 1 > budget:
+                break
+            kept.append(line)
+            size += len(line) + 1
+        return "\n".join([opening, *kept, closing]) if kept else None
+
+    if len(lines) >= 3 and all(line.strip().startswith("|") for line in lines):
+        kept = lines[:2]
+        size = len(lines[0]) + 1 + len(lines[1])
+        for line in lines[2:]:
+            if size + 1 + len(line) > budget:
+                break
+            kept.append(line)
+            size += 1 + len(line)
+        return "\n".join(kept) if len(kept) > 2 else None
+
+    return None
+
+
 def _extract_query_terms(query: str) -> list[str]:
     """Extract informative non-stopword tokens from the query."""
     tokens = re.findall(r"[A-Za-z0-9_\-\.]+", query.lower())
@@ -318,6 +350,7 @@ def compress_hits(query: str, hits: list[dict], max_chars: int) -> list[dict]:
             selected.append(lead_block)
             used_chars += lead_block["len"]
 
+        oversized = None
         for b in scored_blocks_sorted:
             if b["idx"] == 0 and lead_block in selected:
                 continue
@@ -325,16 +358,29 @@ def compress_hits(query: str, hits: list[dict], max_chars: int) -> list[dict]:
             # worst case so the assembled text still respects the budget.
             sep = 2 if selected else 0
             if used_chars + sep + b["len"] > allocated_budget:
+                if oversized is None:
+                    oversized = b
                 continue
             selected.append(b)
             used_chars += sep + b["len"]
 
+        # The best-scoring block that did not fit is often the answer itself,
+        # e.g. a single YAML example. If it is a code block or table, keep as
+        # many whole lines of it as the remaining budget allows rather than
+        # dropping it.
+        if oversized is not None:
+            sep = 2 if selected else 0
+            truncated = _truncate_block(oversized["text"], allocated_budget - used_chars - sep)
+            if truncated:
+                selected.append({**oversized, "text": truncated, "len": len(truncated)})
+                used_chars += sep + len(truncated)
+
         selected.sort(key=lambda x: x["idx"])
         surplus_budget = max(0, allocated_budget - used_chars)
 
-        # Every block was too large for this hit's budget (e.g. a single
-        # oversized code block or table): drop the hit instead of returning
-        # it with empty content, and pass its budget on to the next hit.
+        # Nothing fit, not even a truncated code block or table: drop the hit
+        # instead of returning it with empty content, and pass its budget on
+        # to the next hit.
         if not selected:
             continue
 

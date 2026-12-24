@@ -191,7 +191,7 @@ def test_compressor_respects_budget_with_many_hits():
     assert total <= max_chars, total
 
 
-def test_compressor_skips_oversized_atomic_code_block():
+def test_compressor_never_includes_oversized_code_block_whole():
     oversized_code = "```python\n" + ("print('oversized')\n" * 80) + "```"
     hits = [{"entity": {"content_text": f"Intro sentence about the requested example.\n\n{oversized_code}"}}]
     max_chars = 120
@@ -202,7 +202,7 @@ def test_compressor_skips_oversized_atomic_code_block():
     assert all(oversized_code not in hit["entity"]["content_text"] for hit in compressed)
 
 
-def test_compressor_skips_oversized_atomic_table():
+def test_compressor_never_includes_oversized_table_whole():
     oversized_table = "| col | value |\n| --- | --- |\n" + "| item | " + ("x" * 40) + " |\n" * 20
     hits = [{"entity": {"content_text": f"Intro sentence about a table.\n\n{oversized_table}"}}]
     max_chars = 100
@@ -213,9 +213,81 @@ def test_compressor_skips_oversized_atomic_table():
     assert all(oversized_table not in hit["entity"]["content_text"] for hit in compressed)
 
 
-def test_compressor_drops_hit_when_every_block_is_oversized():
-    oversized_code = "```python\n" + ("print('oversized')\n" * 80) + "```"
-    hits = [{"entity": {"content_text": oversized_code}}]
+def _yaml_block(lines: int) -> str:
+    body = "\n".join(f"  key_{n}: value-{n:04d}" for n in range(lines))
+    return f"```yaml\napiVersion: v1\nkind: ConfigMap\ndata:\n{body}\n```"
+
+
+def _assert_line_boundary_truncation(text: str, original: str, opening: str):
+    assert text.startswith(opening + "\n")
+    assert text.endswith("\n```")
+    original_lines = set(original.split("\n"))
+    assert all(line in original_lines for line in text.split("\n"))
+    assert text != original
+
+
+def test_compressor_truncates_lone_oversized_code_block_at_line_boundary():
+    yaml_block = _yaml_block(40)
+    hits = [{"entity": {"content_text": yaml_block}}]
+
+    compressed = compressor.compress_hits("configmap yaml", hits, 300)
+
+    assert len(compressed) == 1
+    text = compressed[0]["entity"]["content_text"]
+    assert len(text) <= 300
+    _assert_line_boundary_truncation(text, yaml_block, "```yaml")
+
+
+def test_compressor_keeps_truncated_code_block_next_to_intro():
+    yaml_block = _yaml_block(40)
+    hits = [{"entity": {"content_text": f"Use this ConfigMap.\n\n{yaml_block}"}}]
+
+    compressed = compressor.compress_hits("configmap yaml", hits, 300)
+
+    text = compressed[0]["entity"]["content_text"]
+    assert len(text) <= 300
+    intro, code = text.split("\n\n", 1)
+    assert intro == "Use this ConfigMap."
+    _assert_line_boundary_truncation(code, yaml_block, "```yaml")
+
+
+def test_compressor_truncates_oversized_table_keeping_header():
+    rows = "\n".join(f"| row {n} | {'x' * 20} |" for n in range(20))
+    table = f"| name | value |\n| --- | --- |\n{rows}"
+    hits = [{"entity": {"content_text": table}}]
+
+    compressed = compressor.compress_hits("table values", hits, 150)
+
+    text = compressed[0]["entity"]["content_text"]
+    assert len(text) <= 150
+    lines = text.split("\n")
+    assert lines[:2] == ["| name | value |", "| --- | --- |"]
+    assert len(lines) > 2
+    assert all(line in table.split("\n") for line in lines)
+
+
+def test_lower_ranked_yaml_answer_survives_default_budget():
+    # DOCS_CONTEXT_MAX_CHARS=4000 with top_k=5 leaves hits 3-5 roughly 500-700
+    # characters; a hit whose answer is one 800-character YAML block must not
+    # disappear.
+    filler = "Kubeflow notebooks run in a namespace. " * 40
+    yaml_block = _yaml_block(36)
+    assert 780 <= len(yaml_block) <= 820
+    hits = [{"entity": {"content_text": filler}} for _ in range(3)]
+    hits.append({"entity": {"content_text": yaml_block}})
+    hits.append({"entity": {"content_text": filler}})
+
+    compressed = compressor.compress_hits("configmap yaml", hits, 4000)
+
+    assert sum(len(h["entity"]["content_text"]) for h in compressed) <= 4000
+    yaml_hits = [h for h in compressed if h["entity"]["content_text"].startswith("```yaml")]
+    assert len(yaml_hits) == 1
+    _assert_line_boundary_truncation(yaml_hits[0]["entity"]["content_text"], yaml_block, "```yaml")
+
+
+def test_compressor_drops_hit_when_not_even_one_line_fits():
+    one_long_line = "```python\n" + "x = '" + ("y" * 400) + "'\n```"
+    hits = [{"entity": {"content_text": one_long_line}}]
 
     compressed = compressor.compress_hits("python example", hits, 120)
 
@@ -223,10 +295,10 @@ def test_compressor_drops_hit_when_every_block_is_oversized():
 
 
 def test_compressor_passes_budget_of_dropped_hit_to_next_hit():
-    oversized_code = "```python\n" + ("print('oversized')\n" * 80) + "```"
+    one_long_line = "```python\n" + "x = '" + ("y" * 400) + "'\n```"
     small = "Short answer about the requested example."
     hits = [
-        {"entity": {"content_text": oversized_code}},
+        {"entity": {"content_text": one_long_line}},
         {"entity": {"content_text": small}},
     ]
 
